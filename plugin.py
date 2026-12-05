@@ -1,20 +1,9 @@
 """Teamarr Assistant: helps Teamarr work with Dispatcharr.
 
-Team tags. Teamarr's feed separation can't tell that "SPORTS NETWORK" is a
-team's broadcaster when ESPN's broadcast data doesn't list it (Teamarr issue #1172).
-It does recognise a team name in parentheses in the stream name, "... (Team Name)",
-and then files the stream under that team's home or away feed depending on the game.
-This plugin appends those tags. Dispatcharr identifies streams by URL (M3U hash key), so
-a renamed stream keeps its channel assignments; each M3U refresh writes the provider's
-name back, so the tags are re-applied after every refresh (m3u_refresh). A channel that
-carries several teams (two teams in one city) gets one tag per team; Teamarr only uses
-the one matching the game's teams.
-
 Teamarr sync. Teamarr only sees new provider streams when it next generates. After each
 refresh of the chosen account, the stream names in the chosen groups are compared with
 the last check, and new names start a generation. Names are compared rather than the
-refresh's "streams updated" count, because the tags above make that count non-zero on
-every refresh. Sync runs after tagging, in the same action, so Teamarr sees the tags.
+refresh's "streams updated" count, which is rarely zero.
 
 Daily run. With a daily time set, the first refresh at or after it also starts one
 generation, so Teamarr's own scheduler can be switched off. That scheduler also refreshes
@@ -22,16 +11,25 @@ Teamarr's team and league cache, so the daily run does that first when it is sta
 cache refresh takes minutes, so it is started and the generation follows on a later
 refresh. New streams found before that day's daily run wait for it, which stops the date
 change at midnight from causing two runs.
+
+Linear attach: see the section further down.
+
+Team tags (up to 2.1) are gone: Teamarr 2.28's Broadcaster Teams settings now tell it
+which team a regional network belongs to, so stream names are no longer changed.
 """
 import copy
 import json
 import logging
 import os
 import re
+import threading
 import time
+import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
+from datetime import timezone as dt_timezone
 from zoneinfo import ZoneInfo
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugin.json"), encoding="utf-8") as _f:
@@ -52,43 +50,6 @@ _MONTH_RE = (
 _ISO_DATE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 _MONTH_DAY = re.compile(rf"\b{_MONTH_RE}\.?\s+(\d{{1,2}})(?![\d:])", re.I)
 _DAY_MONTH = re.compile(rf"\b(\d{{1,2}})\s+{_MONTH_RE}\b", re.I)
-
-
-def _parse(text):
-    """'PATTERN = Team A, Team B' lines -> [(pattern_lower, [teams])]."""
-    rules = []
-    for line in (text or "").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        pattern, teams = line.split("=", 1)
-        teams = [t.strip() for t in teams.split(",") if t.strip()]
-        if pattern.strip() and teams:
-            rules.append((pattern.strip().lower(), teams))
-    return rules
-
-
-def _rules(settings):
-    """Rules from the 'channels' table; falls back to the old 'mappings' text (v1.0)."""
-    rows = settings.get("channels")
-    if not isinstance(rows, list):
-        if isinstance(settings.get("mappings"), str):
-            return _parse(settings["mappings"])
-        rows = next(f["default"] for f in _MANIFEST["fields"] if f["id"] == "channels")
-    return _parse("\n".join(f"{r.get('channel') or ''} = {r.get('teams') or ''}" for r in rows if isinstance(r, dict)))
-
-
-def _strip_tags(name, teams):
-    """Remove our ' (Team)' tags from the end of a name (any order)."""
-    tags = {f"({t})".lower() for t in teams}
-    changed = True
-    while changed:
-        changed = False
-        for tag in tags:
-            if name.lower().endswith(" " + tag):
-                name = name[: -(len(tag) + 1)].rstrip()
-                changed = True
-    return name
 
 
 def _number(settings, key, default):
@@ -340,6 +301,514 @@ def _choices():
     return list(accounts), list(groups), (config.settings if config else None) or {}
 
 
+# ---------------------------------------------------------------------------
+# Linear attach (2.1)
+#
+# Teamarr's guide matcher misses some linear broadcasts, e.g. a sub-title like
+# "Conference Championship: Away Team at Home Team" (no space before the colon).
+# After each Teamarr generation this adds the streams of linear channels (national sports networks)
+# whose Dispatcharr guide names both teams of a game near kickoff to that game's
+# Teamarr channel. Streams are only ever added, never removed.
+#
+# Teamarr re-pushes its own stream list on a generation, which drops these extra
+# streams, so they are added again after every generation. A stream that goes missing
+# with no generation in between was removed by the user and is not added again.
+# ---------------------------------------------------------------------------
+LINEAR_STATE_FILE = "linear_state.json"
+LINEAR_LOCK_FILE = "linear.lock"
+LINEAR_POLL_SECONDS = 30
+LINEAR_POLL_LIMIT = 90 * 60
+LEAGUE_CACHE_SECONDS = 12 * 3600
+_PREFIX_SEP = re.compile(r"\s*:\s+|\s+:\s*|\s+[-–—]\s+")
+_league_cache = {}
+_watching = set()
+
+
+def _linear_settings(settings):
+    field_default = {f["id"]: f.get("default") for f in _MANIFEST["fields"]}
+    value = lambda key: settings.get(key, field_default.get(key))  # noqa: E731
+    leagues = value("linear_leagues") or ""
+    leagues = leagues if isinstance(leagues, list) else leagues.split(",")
+    return {
+        "enabled": bool(value("linear_enabled")),
+        "url": (value("teamarr_url") or "").strip().rstrip("/"),
+        "window": _number(settings, "linear_window_minutes", field_default.get("linear_window_minutes", 15)),
+        "max": _number(settings, "linear_max_streams", field_default.get("linear_max_streams", 6)),
+        "leagues": {x.strip().lower() for x in leagues if x and x.strip()},
+        "dry_run": bool(value("linear_dry_run")),
+    }
+
+
+def _norm(text):
+    """Lower case, accents and punctuation gone, 'State'/'Saint' -> 'st', padded with spaces."""
+    text = unicodedata.normalize("NFKD", text or "")
+    text = "".join(c for c in text if not unicodedata.combining(c)).lower()
+    text = re.sub(r"['’`.]", "", text.replace("&", " and "))
+    words = re.sub(r"[^a-z0-9]+", " ", text).split()
+    return " " + " ".join("st" if w in ("state", "saint") else w for w in words) + " "
+
+
+def _strip_prefix(title):
+    """'College Football: A at B' -> 'A at B'. Takes ' : ', ': ' and ' - ' (first one only)."""
+    parts = _PREFIX_SEP.split(title or "", maxsplit=1)
+    return parts[1].strip() if len(parts) == 2 and parts[1].strip() else (title or "").strip()
+
+
+def _team_variants(full, short_names=()):
+    """Names a guide may use for a team: full name, short name(s), and the place name
+    without the mascot ('GA Southern' + 'Georgia Southern Eagles' -> 'georgia southern')."""
+    full_words = _norm(full).split()
+    names = {" ".join(full_words)}
+    for short in short_names:
+        short_words = _norm(short).split()
+        if not short_words:
+            continue
+        names.add(" ".join(short_words))
+        last = short_words[-1]
+        if last in full_words:
+            cut = len(full_words) - full_words[::-1].index(last)
+            names.add(" ".join(full_words[:cut]))
+    if len(full_words) >= 2:
+        names.add(" ".join(full_words[:-1]))
+    return sorted((n for n in names if len(n) >= 3), key=len, reverse=True)
+
+
+def _abbrev_re(abbrev):
+    abbrev = (abbrev or "").strip()
+    if len(abbrev) < 3 or not abbrev.isalnum():
+        return None
+    return re.compile(rf"(?<![A-Za-z0-9]){re.escape(abbrev)}(?![A-Za-z0-9])")
+
+
+def _find_team(norm_text, raw_text, team):
+    """Length of the best name of `team` found in the text (0 = none), and that name."""
+    for name in team["variants"]:
+        if f" {name} " in norm_text:
+            return len(name), name
+    if team["abbrev"] and team["abbrev"].search(raw_text):
+        return 1, None
+    return 0, None
+
+
+def _names_both(text, home, away):
+    """Score > 0 when the text names both teams. The longer name is blanked out before
+    the other team is looked for, so 'Georgia' does not match inside 'Georgia Tech'."""
+    raw = unicodedata.normalize("NFKD", text or "")
+    norm = _norm(text)
+    found = [(_find_team(norm, raw, t), t) for t in (home, away)]
+    found.sort(key=lambda f: f[0][0], reverse=True)
+    (first_score, first_name), _ = found[0]
+    if not first_score:
+        return 0
+    if first_name:
+        norm = norm.replace(f" {first_name} ", " # ")
+    second_score, _ = _find_team(norm, raw, found[1][1])
+    return first_score + second_score if second_score else 0
+
+
+def _programme_score(title, sub_title, description, home, away):
+    """Title (category prefix stripped) and sub-title first, then everything."""
+    core = f"{_strip_prefix(title)} | {sub_title or ''}"
+    score = _names_both(core, home, away)
+    if score:
+        return score
+    return _names_both(f"{title or ''} | {sub_title or ''} | {description or ''}", home, away)
+
+
+def _parse_time(value):
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=dt_timezone.utc)
+
+
+def _make_team(full, abbrev, short_names):
+    return {"name": full, "variants": _team_variants(full, short_names), "abbrev": _abbrev_re(abbrev)}
+
+
+def _games(managed, league_teams, leagues):
+    """Teamarr managed channels -> game dicts. league_teams: {league: {full name lower: [short names]}}."""
+    games = []
+    for row in managed:
+        start = _parse_time(row.get("event_date"))
+        league = (row.get("league") or "").lower()
+        if (
+            row.get("channel_type", "event") != "event"
+            or row.get("deleted_at")
+            or not row.get("dispatcharr_channel_id")
+            or not row.get("home_team")
+            or not row.get("away_team")
+            or start is None
+            or (leagues and league not in leagues)
+        ):
+            continue
+        shorts = league_teams.get(league) or {}
+        games.append({
+            "channel": int(row["dispatcharr_channel_id"]),
+            "teamarr_id": row.get("id"),
+            "name": row.get("channel_name") or row.get("event_name") or "",
+            "league": league,
+            "start": start,
+            "home": _make_team(row["home_team"], row.get("home_team_abbrev"), shorts.get(row["home_team"].lower(), [])),
+            "away": _make_team(row["away_team"], row.get("away_team_abbrev"), shorts.get(row["away_team"].lower(), [])),
+        })
+    return games
+
+
+def match_programmes(games, programmes, epg_channels, window):
+    """Pair games with linear channels whose guide names both teams near kickoff.
+
+    programmes: [(epg_id, start, title, sub_title, description)].
+    epg_channels: {epg_id: [(channel_id, channel_name)]}.
+    Returns {game channel: [(source channel id, source name, shown title)]}, sources in guide order.
+    A programme that fits several games goes to the best-named one only; a tie goes to none.
+    """
+    from datetime import timedelta
+
+    span = timedelta(minutes=window)
+    found = {}
+    for epg_id, start, title, sub_title, description in programmes:
+        if epg_id not in epg_channels:
+            continue
+        scored = []
+        for game in games:
+            if abs(start - game["start"]) > span:
+                continue
+            score = _programme_score(title, sub_title, description, game["home"], game["away"])
+            if score:
+                scored.append((score, game))
+        if not scored:
+            continue
+        best = max(s for s, _ in scored)
+        winners = [g for s, g in scored if s == best]
+        if len(winners) != 1:
+            continue
+        shown = _strip_prefix(f"{title}: {sub_title}" if sub_title else title)
+        for channel_id, name in epg_channels[epg_id]:
+            pairs = found.setdefault(winners[0]["channel"], [])
+            if all(channel_id != c for c, _, _ in pairs):
+                pairs.append((channel_id, name, shown))
+    return found
+
+
+def detect_removed(state, current, generation_done):
+    """Move tracked streams that went missing into 'user_removed'.
+
+    current: {game channel: [stream ids now on it]}. generation_done: epoch of the last
+    finished Teamarr generation. Missing since a later generation = Teamarr dropped it
+    (add again). Missing with no generation since we saw it = the user removed it.
+    """
+    tracked = state.setdefault("tracked", {})
+    removed = state.setdefault("user_removed", {})
+    changed = False
+    for channel, streams in list(tracked.items()):
+        if int(channel) not in current:
+            continue
+        present = set(current[int(channel)])
+        for sid, seen_at in list(streams.items()):
+            if int(sid) in present:
+                continue
+            del streams[sid]
+            changed = True
+            if generation_done <= seen_at:
+                removed.setdefault(channel, [])
+                if int(sid) not in removed[channel]:
+                    removed[channel].append(int(sid))
+        if not streams:
+            del tracked[channel]
+    return changed
+
+
+def plan_adds(matches, source_streams, current, state, limit):
+    """Streams to add per game channel, and streams already there to track.
+
+    source_streams: {source channel: [stream ids in order]}. Never more than `limit`
+    linear streams per channel; never one the user removed.
+    """
+    tracked = state.get("tracked", {})
+    removed = state.get("user_removed", {})
+    adds, present = {}, {}
+    for channel, sources in matches.items():
+        on_channel = set(current.get(channel, []))
+        gone = set(removed.get(str(channel), []))
+        ours = set(int(s) for s in tracked.get(str(channel), {}))
+        wanted = []
+        for source_id, _, _ in sources:
+            for sid in source_streams.get(source_id, []):
+                if sid not in wanted and sid not in gone:
+                    wanted.append(sid)
+        have = [s for s in wanted if s in on_channel]
+        present[channel] = have
+        room = max(0, limit - len(set(have) | (ours & on_channel)))
+        new = [s for s in wanted if s not in on_channel][:room]
+        if new:
+            adds[channel] = new
+    return adds, present
+
+
+def _load_linear_state(data_dir):
+    try:
+        with open(os.path.join(data_dir, LINEAR_STATE_FILE), encoding="utf-8") as f:
+            state = json.load(f)
+        if isinstance(state, dict):
+            return state
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _save_linear_state(data_dir, state):
+    path = os.path.join(data_dir, LINEAR_STATE_FILE)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    os.replace(path + ".tmp", path)
+
+
+def _league_teams(url, leagues):
+    """{league: {full name lower: [short names]}} from Teamarr's team cache (one call per league, cached)."""
+    out = {}
+    for league in sorted(leagues):
+        cached = _league_cache.get(league)
+        if cached and time.time() - cached[0] < LEAGUE_CACHE_SECONDS:
+            out[league] = cached[1]
+            continue
+        try:
+            rows = _get_json(f"{url}/api/v1/cache/leagues/{urllib.parse.quote(league)}/teams")
+        except Exception:
+            logging.getLogger(LOGGER_NAME).warning("Teamarr Assistant: no team list for %s", league)
+            rows = []
+        names = {}
+        for row in rows if isinstance(rows, list) else []:
+            full, short = row.get("team_name"), row.get("team_short_name")
+            if full and short and short not in names.setdefault(full.lower(), []):
+                names[full.lower()].append(short)
+        _league_cache[league] = (time.time(), names)
+        out[league] = names
+    return out
+
+
+def _teamarr_removed(url, teamarr_id):
+    """Stream ids the user removed from this channel in Teamarr."""
+    data = _get_json(f"{url}/api/v1/channels/managed/{int(teamarr_id)}/streams")
+    return {int(r["dispatcharr_stream_id"]) for r in data.get("removed_streams") or [] if r.get("dispatcharr_stream_id")}
+
+
+def _epoch(value):
+    moment = _parse_time(value) if value else None
+    return moment.timestamp() if moment else 0
+
+
+def _current_streams(channel_ids):
+    from apps.channels.models import ChannelStream
+
+    current = {int(c): [] for c in channel_ids}
+    rows = ChannelStream.objects.filter(channel_id__in=list(current)).order_by("channel_id", "order", "id")
+    for channel, sid in rows.values_list("channel_id", "stream_id"):
+        current[channel].append(sid)
+    return current
+
+
+def _linear_sources(exclude):
+    """{epg_id: [(channel id, name)]} for channels with a guide that Teamarr does not manage."""
+    from django.db.models import Q
+    from apps.channels.models import Channel
+
+    rows = (
+        Channel.objects.filter(Q(epg_data__isnull=False) | Q(override__epg_data__isnull=False))
+        .exclude(id__in=list(exclude))
+        .order_by("channel_number", "id")
+        .values("id", "name", "epg_data_id", "epg_data__tvg_id", "override__epg_data_id", "override__epg_data__tvg_id")
+    )
+    out = {}
+    for r in rows:
+        epg_id = r["override__epg_data_id"] or r["epg_data_id"]
+        tvg = (r["override__epg_data__tvg_id"] if r["override__epg_data_id"] else r["epg_data__tvg_id"]) or ""
+        if epg_id and not tvg.lower().startswith("teamarr"):
+            out.setdefault(epg_id, []).append((r["id"], r["name"]))
+    return out
+
+
+def _programmes(epg_ids, starts, window):
+    """The single guide query of a run: programmes on these guides starting near any kickoff."""
+    from datetime import timedelta
+    from django.db.models import Q
+    from apps.epg.models import ProgramData
+
+    span = timedelta(minutes=window)
+    near = Q()
+    for start in sorted(set(starts)):
+        near |= Q(start_time__gte=start - span, start_time__lte=start + span)
+    if not epg_ids or not starts:
+        return []
+    rows = ProgramData.objects.filter(near, epg_id__in=list(epg_ids)).order_by("start_time", "id")
+    return list(rows.values_list("epg_id", "start_time", "title", "sub_title", "description"))
+
+
+def _write_adds(adds):
+    from django.db import transaction
+    from django.db.models import Max
+    from apps.channels.models import ChannelStream
+
+    created = 0
+    with transaction.atomic():
+        for channel, sids in adds.items():
+            top = ChannelStream.objects.filter(channel_id=channel).aggregate(m=Max("order"))["m"]
+            order = -1 if top is None else top
+            for sid in sids:
+                order += 1
+                _, new = ChannelStream.objects.get_or_create(channel_id=channel, stream_id=sid, defaults={"order": order})
+                created += int(new)
+    return created
+
+
+class _Lock:
+    """One linear run at a time per data dir (refresh events and the watcher may overlap)."""
+
+    def __init__(self, data_dir):
+        self.path = os.path.join(data_dir, LINEAR_LOCK_FILE)
+        self.file = None
+
+    def __enter__(self):
+        import fcntl
+
+        self.file = open(self.path, "w")
+        try:
+            fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    def __exit__(self, *exc):
+        self.file.close()
+
+
+def linear_run(cfg, data_dir, status=None, managed=None, force=False):
+    """One linear attach pass. Returns a message, or None when there was nothing to do.
+
+    force=False: attach only when a Teamarr generation finished since the last pass,
+    otherwise just notice streams the user removed. force=True (the manual action): attach now.
+    """
+    log = logging.getLogger(LOGGER_NAME)
+    with _Lock(data_dir) as got:
+        if not got:
+            return "Linear: another run is in progress."
+        status = status if status is not None else _get_json(f"{cfg['url']}/api/v1/epg/generate/status")
+        if status.get("in_progress"):
+            return "Linear: Teamarr is generating, will attach when it ends." if force else None
+        marker = status.get("completed_at") or ""
+        done = _epoch(marker)
+        state = _load_linear_state(data_dir)
+        new_generation = bool(marker) and marker != state.get("last_generation")
+        if not force and not new_generation:
+            tracked = [int(c) for c in state.get("tracked", {})]
+            if tracked and not cfg["dry_run"] and detect_removed(state, _current_streams(tracked), done):
+                _save_linear_state(data_dir, state)
+            return None
+
+        if managed is None:
+            managed = _get_json(f"{cfg['url']}/api/v1/channels/managed").get("channels") or []
+        leagues = {(r.get("league") or "").lower() for r in managed if r.get("league")}
+        if cfg["leagues"]:
+            leagues &= cfg["leagues"]
+        games = _games(managed, _league_teams(cfg["url"], leagues), cfg["leagues"])
+        managed_ids = {int(r["dispatcharr_channel_id"]) for r in managed if r.get("dispatcharr_channel_id")}
+        epg_channels = _linear_sources(managed_ids)
+        programmes = _programmes(epg_channels, [g["start"] for g in games], cfg["window"])
+        matches = match_programmes(games, programmes, epg_channels, cfg["window"])
+
+        source_ids = {c for pairs in matches.values() for c, _, _ in pairs}
+        both = _current_streams(set(matches) | source_ids | {int(c) for c in state.get("tracked", {})})
+        current = {c: v for c, v in both.items() if c not in source_ids}
+        saved = state
+        state = copy.deepcopy(state)  # a dry run works on a copy and saves only the marker
+        detect_removed(state, current, done)
+        # Channels Teamarr no longer manages: forget them.
+        for key in ("tracked", "user_removed"):
+            state[key] = {c: v for c, v in state.get(key, {}).items() if int(c) in managed_ids}
+
+        adds, present = plan_adds(matches, {c: both.get(c, []) for c in source_ids}, current, state, cfg["max"])
+        by_channel = {g["channel"]: g for g in games}
+        for channel in list(adds):
+            try:
+                gone = _teamarr_removed(cfg["url"], by_channel[channel]["teamarr_id"])
+            except Exception as e:
+                log.warning("Teamarr Assistant: could not read removed streams for %s: %s", channel, e)
+                del adds[channel]
+                continue
+            adds[channel] = [s for s in adds[channel] if s not in gone]
+            if not adds[channel]:
+                del adds[channel]
+
+        verb = "Would attach" if cfg["dry_run"] else "Attached"
+        lines = []
+        for channel, sources in sorted(matches.items()):
+            names = ", ".join(sorted({n for _, n, _ in sources}))
+            new = adds.get(channel, [])
+            lines.append(
+                f"{by_channel[channel]['name']} <- {names} '{sources[0][2]}': "
+                f"{len(new)} new, {len(present.get(channel, []))} already there"
+            )
+        created = 0
+        if not cfg["dry_run"]:
+            created = _write_adds(adds) if adds else 0
+            now = time.time()
+            for channel in matches:
+                keep = state.setdefault("tracked", {}).setdefault(str(channel), {})
+                for sid in present.get(channel, []) + adds.get(channel, []):
+                    keep[str(sid)] = now
+        if cfg["dry_run"]:
+            state = saved
+        state["last_generation"] = marker
+        state["last_run"] = time.time()
+        _save_linear_state(data_dir, state)
+        count = created if not cfg["dry_run"] else sum(len(v) for v in adds.values())
+        summary = (
+            f"Linear: {verb} {count} stream(s) to {len(adds)} channel(s); "
+            f"{len(matches)} of {len(games)} game(s) found in the guide."
+        )
+        if count or cfg["dry_run"] or force:
+            log.info("Teamarr Assistant: %s %s", summary, " | ".join(lines))
+        return "\n".join([summary] + lines[:40])
+
+
+def _watch_generation(settings, data_dir):
+    """Wait in the background for the generation we started, then attach."""
+    cfg = _linear_settings(settings)
+    if not cfg["enabled"] or not cfg["url"] or data_dir in _watching:
+        return
+    _watching.add(data_dir)
+
+    def wait():
+        log = logging.getLogger(LOGGER_NAME)
+        try:
+            try:
+                from django.db import close_old_connections
+
+                close_old_connections()
+            except ImportError:
+                pass
+            deadline = time.time() + LINEAR_POLL_LIMIT
+            while time.time() < deadline:
+                time.sleep(LINEAR_POLL_SECONDS)
+                status = _get_json(f"{cfg['url']}/api/v1/epg/generate/status")
+                if not status.get("in_progress"):
+                    linear_run(cfg, data_dir, status=status)
+                    return
+        except Exception:
+            log.exception("Teamarr Assistant: linear attach after generation failed")
+        finally:
+            _watching.discard(data_dir)
+            try:
+                from django.db import connection
+
+                connection.close()
+            except Exception:
+                pass
+
+    threading.Thread(target=wait, name="teamarr-assistant-linear", daemon=True).start()
+
+
 class Plugin:
     name = _MANIFEST["name"]
     version = _MANIFEST["version"]
@@ -362,32 +831,57 @@ class Plugin:
             return self._sync(settings, context, write=False)
         if action_id == "sync_now":
             return self._sync_now(settings, context)
-        if params.get("event") == "m3u_refresh" and action_id == "apply":
-            return self._after_refresh(settings, context, params.get("payload") or {})
-        rules = _rules(settings)
-        if not rules:
-            return {"status": "error", "message": "No mappings set. Add lines like 'SPORTS NETWORK = Team Name'."}
-        if action_id in ("apply", "preview"):
-            return self._apply(rules, write=action_id == "apply")
-        if action_id == "remove_tags":
-            return self._remove(rules)
+        if action_id == "linear_attach":
+            return self._linear_now(settings, context)
+        if action_id == "refresh_check":
+            if params.get("event") == "m3u_refresh":
+                payload = params.get("payload") or {}
+            else:
+                # Pressed by hand: act as after a refresh of the chosen account.
+                payload = {"account_name": _sync_settings(settings)["account"]}
+            return self._after_refresh(settings, context, payload)
         return {"status": "error", "message": f"Unknown action '{action_id}'"}
 
     def _after_refresh(self, settings, context, payload):
-        """Tag first so Teamarr sees the tags, then run the sync for the chosen account."""
-        log = logging.getLogger(LOGGER_NAME)
+        """Sync check for the chosen account, then the linear attach check."""
         messages = []
-        rules = _rules(settings)
-        if rules:
-            try:
-                messages.append(self._apply(rules, write=True)["message"])
-            except Exception as e:
-                log.exception("Teamarr Assistant: tagging failed")
-                messages.append(f"Tagging failed: {e}")
         cfg = _sync_settings(settings)
         if cfg["enabled"] and (payload.get("account_name") or "").lower() == cfg["account"].lower():
             messages.append(self._sync(settings, context, write=True)["message"])
-        return {"status": "ok", "message": "\n".join(messages)}
+        linear = self._linear_auto(settings, context)
+        if linear:
+            messages.append(linear)
+        return {"status": "ok", "message": "\n".join(messages) or "Nothing to do."}
+
+    @staticmethod
+    def _linear_auto(settings, context):
+        """After a refresh: attach if a generation ended since the last pass. Never raises."""
+        cfg = _linear_settings(settings)
+        if not cfg["enabled"] or not cfg["url"]:
+            return None
+        try:
+            return linear_run(cfg, context["data_dir"])
+        except Exception as e:
+            logging.getLogger(LOGGER_NAME).warning("Teamarr Assistant: linear attach skipped: %s", e)
+            return None
+
+    @staticmethod
+    def _linear_now(settings, context):
+        cfg = _linear_settings(settings)
+        if not cfg["url"]:
+            return {"status": "error", "message": "Linear: fill in the Teamarr URL first."}
+        try:
+            return {"status": "ok", "message": linear_run(cfg, context["data_dir"], force=True)}
+        except Exception as e:
+            logging.getLogger(LOGGER_NAME).exception("Teamarr Assistant: linear attach failed")
+            return {"status": "error", "message": f"Linear: failed: {e}"}
+
+    @staticmethod
+    def _started(result, settings, data_dir):
+        """Pass a start result through; when a generation started, attach once it ends."""
+        if result == "started":
+            _watch_generation(settings, data_dir)
+        return result
 
     @staticmethod
     def _sync_problem(cfg):
@@ -414,10 +908,10 @@ class Plugin:
                 now.date(),
                 state,
                 time.time(),
-                lambda: _start_generation(cfg["url"]),
+                lambda: self._started(_start_generation(cfg["url"]), settings, data_dir),
                 write,
                 clock=now.strftime("%H:%M"),
-                start_daily=lambda: _start_daily(cfg["url"]),
+                start_daily=lambda: self._started(_start_daily(cfg["url"]), settings, data_dir),
             )
         except Exception as e:
             # Nothing is saved, so the same streams count as new on the next refresh.
@@ -443,61 +937,8 @@ class Plugin:
             return {"status": "error", "message": f"Could not reach Teamarr at {cfg['url']}: {e}"}
         if result == "busy":
             return {"status": "ok", "message": "Teamarr is already generating."}
+        self._started(result, settings, context["data_dir"])
         current = _relevant(_watched_names(cfg), _now().date(), cfg["today_only"])
         state = _load_state(context["data_dir"]) or {}
         _save_state(context["data_dir"], {**state, "names": sorted(current), "last_run": time.time()})
         return {"status": "ok", "message": "Started a Teamarr generation."}
-
-    @staticmethod
-    def _matches(rules):
-        from django.db.models import Q
-        from apps.channels.models import Stream
-
-        # A stream matched by several rows ("XYZ" and "XYZ PLUS") goes to the longest pattern.
-        best = {}
-        for pattern, teams in rules:
-            qs = Stream.objects.filter(Q(name__icontains=pattern) | Q(tvg_id__icontains=pattern.replace(" ", "")))
-            for s in qs.only("id", "name", "tvg_id"):
-                if s.pk not in best or len(pattern) > len(best[s.pk][0]):
-                    best[s.pk] = (pattern, teams, s)
-        for pattern, teams in rules:
-            yield pattern, teams, [s for p, _, s in best.values() if p == pattern]
-
-    def _apply(self, rules, write):
-        from apps.channels.models import Stream
-
-        log = logging.getLogger(LOGGER_NAME)
-        lines, changed, unchanged = [], 0, 0
-        all_teams = [t for _, teams in rules for t in teams]
-        for pattern, teams, streams in self._matches(rules):
-            if not streams:
-                lines.append(f"'{pattern}': no matching streams")
-                continue
-            for s in streams:
-                base = _strip_tags(s.name, all_teams)
-                new = (base + " " + " ".join(f"({t})" for t in teams))[:255]
-                if new == s.name:
-                    unchanged += 1
-                    continue
-                changed += 1
-                lines.append(f"{s.name}  ->  {new}")
-                if write:
-                    Stream.objects.filter(pk=s.pk).update(name=new)
-        verb = "Tagged" if write else "Would tag"
-        summary = f"{verb} {changed} stream(s), {unchanged} already tagged."
-        if write and changed:
-            log.info("Teamarr Assistant: %s", summary)
-        return {"status": "ok", "message": "\n".join([summary] + lines[:40])}
-
-    def _remove(self, rules):
-        from apps.channels.models import Stream
-
-        all_teams = [t for _, teams in rules for t in teams]
-        n = 0
-        for _, _, streams in self._matches(rules):
-            for s in streams:
-                base = _strip_tags(s.name, all_teams)
-                if base != s.name:
-                    Stream.objects.filter(pk=s.pk).update(name=base)
-                    n += 1
-        return {"status": "ok", "message": f"Removed tags from {n} stream(s)."}

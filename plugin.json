@@ -1,35 +1,11 @@
 {
   "name": "Teamarr Assistant",
-  "version": "2.0.0.1",
-  "description": "Helps Teamarr work with Dispatcharr. Tags regional sports network streams with their team(s) so Teamarr can sort them into home and away feeds, and starts a Teamarr generation when new streams appear in the M3U groups you choose, so channels show up soon after your provider posts them.",
+  "version": "3",
+  "description": "Helps Teamarr work with Dispatcharr. Starts a Teamarr generation when new streams appear in the M3U groups you choose, so channels show up soon after your provider posts them, and after each generation adds linear channel streams to game channels when the guide names both teams.",
   "author": "Brxdy22",
   "license": "MIT",
   "repo_url": "https://github.com/Brxdy22/Dispatcharr-Teamarr-Assistant-Plugin",
   "fields": [
-    {
-      "id": "help",
-      "type": "info",
-      "label": "Team tags: how to fill this in",
-      "help_text": "One row per channel. Channel: text to find in the stream name or tvg-id (case-insensitive), e.g. SPORTS NETWORK. Team(s): full team names exactly as Teamarr/ESPN spells them, comma-separated, e.g. City Team, Other City Team. Use Add row for more channels; the bin icon deletes one. Save, then Apply."
-    },
-    {
-      "id": "channels",
-      "type": "table",
-      "label": "Channel = team(s)",
-      "columns": [
-        {
-          "id": "channel",
-          "label": "Channel",
-          "type": "string"
-        },
-        {
-          "id": "teams",
-          "label": "Team(s)",
-          "type": "string"
-        }
-      ],
-      "default": []
-    },
     {
       "id": "sync_help",
       "type": "info",
@@ -95,36 +71,60 @@
       "help_text": "The first refresh at or after this time starts one generation, which lets you turn Teamarr's own scheduler off. New streams found earlier that day wait for it.",
       "default": "off",
       "options": []
+    },
+    {
+      "id": "linear_help",
+      "type": "info",
+      "label": "Linear attach",
+      "help_text": "After each Teamarr generation, adds the streams of linear channels (for example a national sports network) to a Teamarr game channel when that channel's Dispatcharr guide names both teams within the window below of kickoff. Covers guide titles Teamarr's own matcher misses. Streams are only added, never removed. Teamarr drops them again on its next generation, so they are added again after each one. A stream you remove from a game channel is not added back to it."
+    },
+    {
+      "id": "linear_enabled",
+      "type": "boolean",
+      "label": "Attach linear streams after each generation",
+      "default": true
+    },
+    {
+      "id": "linear_window_minutes",
+      "type": "number",
+      "label": "Kickoff window (minutes)",
+      "help_text": "A guide programme counts when it starts this close to the game's start time.",
+      "default": 15
+    },
+    {
+      "id": "linear_max_streams",
+      "type": "number",
+      "label": "Most linear streams per channel",
+      "help_text": "Cap on the linear streams added to one game channel.",
+      "default": 6
+    },
+    {
+      "id": "linear_leagues",
+      "type": "string",
+      "label": "Leagues",
+      "help_text": "Teamarr league codes to cover, comma-separated, e.g. college-football, nba. Blank = all.",
+      "default": ""
+    },
+    {
+      "id": "linear_dry_run",
+      "type": "boolean",
+      "label": "Dry run",
+      "help_text": "Only log what would be attached. Changes nothing.",
+      "default": false
     }
   ],
   "actions": [
     {
-      "id": "apply",
-      "label": "Apply Tags",
-      "description": "Tags every matching stream now. Also runs after each M3U refresh, followed by the Teamarr sync check.",
-      "button_label": "Apply",
-      "button_variant": "filled",
-      "button_color": "green",
+      "id": "refresh_check",
+      "label": "Refresh Check",
+      "description": "Runs after each M3U refresh: the Teamarr sync check for the chosen account, then the linear attach check. Press to run the same check now.",
+      "button_label": "Run",
+      "button_variant": "outline",
+      "button_color": "blue",
       "events": [
         "m3u_refresh"
       ],
       "async": true
-    },
-    {
-      "id": "preview",
-      "label": "Preview Tags",
-      "description": "Lists the streams each line matches and their new names. Changes nothing.",
-      "button_label": "Preview",
-      "button_variant": "outline",
-      "button_color": "blue"
-    },
-    {
-      "id": "remove_tags",
-      "label": "Remove Tags",
-      "description": "Strips the team tags from stream names (the next M3U refresh would also restore them, until Apply runs again).",
-      "button_label": "Remove",
-      "button_variant": "outline",
-      "button_color": "orange"
     },
     {
       "id": "sync_check",
@@ -139,6 +139,14 @@
       "label": "Run Teamarr Now",
       "description": "Starts a Teamarr generation now and records the current streams as seen.",
       "button_label": "Run",
+      "button_variant": "filled",
+      "button_color": "green"
+    },
+    {
+      "id": "linear_attach",
+      "label": "Attach Linear Streams Now",
+      "description": "Matches Teamarr game channels against the Dispatcharr guide now and adds the linear streams it finds (only logs them when Dry run is on).",
+      "button_label": "Attach",
       "button_variant": "filled",
       "button_color": "green"
     }
