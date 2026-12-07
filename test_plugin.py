@@ -756,7 +756,7 @@ class LinearManifest(unittest.TestCase):
         self.assertEqual(fields["linear_leagues"]["default"], "")
         self.assertFalse(fields["linear_dry_run"]["default"])
         self.assertIn("linear_attach", [a["id"] for a in p._MANIFEST["actions"]])
-        self.assertEqual(p._MANIFEST["version"], "3")
+        self.assertEqual(p._MANIFEST["version"], "3.0.0.1")
 
 
 if __name__ == "__main__":

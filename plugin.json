@@ -1,6 +1,8 @@
 {
   "name": "Teamarr Assistant",
-  "version": "3",
+  "version": "3.0.0.1",
+  "manifest_version": 1,
+  "capabilities": ["outbound_network", "background_tasks"],
   "description": "Helps Teamarr work with Dispatcharr. Starts a Teamarr generation when new streams appear in the M3U groups you choose, so channels show up soon after your provider posts them, and after each generation adds linear channel streams to game channels when the guide names both teams.",
   "author": "Brxdy22",
   "license": "MIT",
