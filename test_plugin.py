@@ -373,7 +373,7 @@ class Manifest(unittest.TestCase):
     def test_no_provider_defaults(self):
         fields = {f["id"]: f for f in p._MANIFEST["fields"]}
         self.assertFalse(fields["sync_enabled"]["default"])
-        self.assertEqual(fields["sync_account"]["default"], "")
+        self.assertEqual(fields["sync_account"]["default"], [])
         self.assertEqual(fields["sync_groups"]["default"], [])
         self.assertEqual(fields["sync_groups"]["options"], [])
         self.assertEqual(fields["sync_account"]["options"], [])
@@ -756,7 +756,7 @@ class LinearManifest(unittest.TestCase):
         self.assertEqual(fields["linear_leagues"]["default"], "")
         self.assertFalse(fields["linear_dry_run"]["default"])
         self.assertIn("linear_attach", [a["id"] for a in p._MANIFEST["actions"]])
-        self.assertEqual(p._MANIFEST["version"], "3.0.0.1")
+        self.assertEqual(p._MANIFEST["version"], "3.0.1")
 
 
 if __name__ == "__main__":

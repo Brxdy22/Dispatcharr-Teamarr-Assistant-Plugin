@@ -65,7 +65,7 @@ def _sync_settings(settings):
     return {
         "enabled": bool(value("sync_enabled")),
         "url": (value("teamarr_url") or "").strip().rstrip("/"),
-        "account": (value("sync_account") or "").strip(),
+        "accounts": _group_list(value("sync_account")),
         "groups": _group_list(value("sync_groups")),
         "today_only": bool(value("sync_today_only")),
         "min_new": max(1, _number(settings, "sync_min_new", 1)),
@@ -196,6 +196,14 @@ def _now():
         return datetime.now()
 
 
+def _ci_accounts(accounts):
+    """Account names for an __in filter, matched case-insensitively against the DB."""
+    from apps.m3u.models import M3UAccount
+
+    wanted = {a.lower() for a in accounts}
+    return [n for n in M3UAccount.objects.values_list("name", flat=True) if n.lower() in wanted]
+
+
 def _watched_names(cfg):
     from django.db.models import Q
     from apps.channels.models import Stream
@@ -203,7 +211,7 @@ def _watched_names(cfg):
     groups = Q()
     for group in cfg["groups"]:
         groups |= Q(channel_group__name__iexact=group)
-    streams = Stream.objects.filter(groups, m3u_account__name__iexact=cfg["account"], is_stale=False)
+    streams = Stream.objects.filter(groups, m3u_account__name__in=_ci_accounts(cfg["accounts"]), is_stale=False)
     return set(streams.values_list("name", flat=True))
 
 
@@ -275,7 +283,7 @@ def _build_fields(accounts, groups, settings):
     options = {
         "sync_account": _keep_saved(
             [{"value": a, "label": a} for a in sorted(accounts, key=str.lower)],
-            [(settings.get("sync_account") or "").strip()],
+            _group_list(settings.get("sync_account")),
         ),
         "sync_groups": _keep_saved(group_options, _group_list(settings.get("sync_groups"))),
         "sync_daily_time": _keep_saved(_time_options(), [(settings.get("sync_daily_time") or "").strip()]),
@@ -298,7 +306,13 @@ def _choices():
         enabled=True, m3u_account__is_active=True, m3u_account__locked=False
     ).values_list("channel_group__name", "m3u_account__name")
     config = PluginConfig.objects.filter(key=PLUGIN_KEY).first()
-    return list(accounts), list(groups), (config.settings if config else None) or {}
+    settings = (config.settings if config else None) or {}
+    if config and isinstance(settings.get("sync_account"), str):
+        # Older versions saved one account as text; the page needs a list.
+        settings["sync_account"] = _group_list(settings["sync_account"])
+        config.settings = settings
+        config.save(update_fields=["settings"])
+    return list(accounts), list(groups), settings
 
 
 # ---------------------------------------------------------------------------
@@ -838,7 +852,7 @@ class Plugin:
                 payload = params.get("payload") or {}
             else:
                 # Pressed by hand: act as after a refresh of the chosen account.
-                payload = {"account_name": _sync_settings(settings)["account"]}
+                payload = {"account_name": (_sync_settings(settings)["accounts"] or [""])[0]}
             return self._after_refresh(settings, context, payload)
         return {"status": "error", "message": f"Unknown action '{action_id}'"}
 
@@ -846,7 +860,7 @@ class Plugin:
         """Sync check for the chosen account, then the linear attach check."""
         messages = []
         cfg = _sync_settings(settings)
-        if cfg["enabled"] and (payload.get("account_name") or "").lower() == cfg["account"].lower():
+        if cfg["enabled"] and (payload.get("account_name") or "").lower() in {a.lower() for a in cfg["accounts"]}:
             messages.append(self._sync(settings, context, write=True)["message"])
         linear = self._linear_auto(settings, context)
         if linear:
@@ -885,8 +899,8 @@ class Plugin:
 
     @staticmethod
     def _sync_problem(cfg):
-        if not cfg["url"] or not cfg["account"] or not cfg["groups"]:
-            return "Sync: fill in the Teamarr URL, M3U account and groups first."
+        if not cfg["url"] or not cfg["accounts"] or not cfg["groups"]:
+            return "Sync: fill in the Teamarr URL, M3U account(s) and groups first."
         if cfg["daily_time"] is None:
             return "Sync: the daily run time must look like 00:30, or be blank."
         return None

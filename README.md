@@ -13,7 +13,7 @@ Tested on Dispatcharr 0.33.0 and Teamarr 2.25.1. Version 3 tested on Dispatcharr
 
 Copy this repository's files into `/data/plugins/teamarr_assistant` in your Dispatcharr data folder, then enable **Teamarr Assistant** on the Plugins page.
 
-Or download `teamarr_assistant-3.0.0.1.zip` from Releases and import it on the Plugins page. Use that zip rather than GitHub's source zip, because Dispatcharr names the plugin after the zip's top folder.
+Or download `teamarr_assistant-3.0.1.zip` from Releases and import it on the Plugins page. Use that zip rather than GitHub's source zip, because Dispatcharr names the plugin after the zip's top folder.
 
 
 ## Upgrading from 2.x: team tags removed
@@ -24,8 +24,8 @@ Before upgrading, copy your channel rows into Teamarr's Broadcaster Teams, then 
 
 ## Teamarr sync
 
-1. Give the M3U account a frequent refresh schedule in Dispatcharr, for example a cron of `*/15 * * * *`. Dispatcharr only sees provider changes when it refreshes.
-2. Fill in the Teamarr URL, pick the M3U account and groups to watch, then turn on **Start Teamarr when new streams appear**. Press **Reload Plugin** on this plugin's page to see newly added accounts and groups in the lists.
+1. Give each watched M3U account a frequent refresh schedule in Dispatcharr, for example a cron of `*/15 * * * *`. Dispatcharr only sees provider changes when it refreshes.
+2. Fill in the Teamarr URL, pick one or more M3U accounts and the groups to watch, then turn on **Start Teamarr when new streams appear**. Press **Reload Plugin** on this plugin's page to see newly added accounts and groups in the lists.
 3. Use **Check Sync** to see what it would do. **Refresh Check** runs the same steps as after a refresh of the chosen account.
 
 Keep Teamarr's own schedule running as well, unless you use the daily run below. Generations also create the day's channels, remove finished ones, and attach and detach time-windowed streams from linear channels.

@@ -1,6 +1,6 @@
 {
   "name": "Teamarr Assistant",
-  "version": "3.0.0.1",
+  "version": "3.0.1",
   "manifest_version": 1,
   "capabilities": ["outbound_network", "background_tasks"],
   "description": "Helps Teamarr work with Dispatcharr. Starts a Teamarr generation when new streams appear in the M3U groups you choose, so channels show up soon after your provider posts them, and after each generation adds linear channel streams to game channels when the guide names both teams.",
@@ -12,7 +12,7 @@
       "id": "sync_help",
       "type": "info",
       "label": "Teamarr sync",
-      "help_text": "After each refresh of the M3U account below, compares the stream names in the groups below with the last check. If new ones appear, a Teamarr generation starts. Dispatcharr only sees provider changes when it refreshes, so give the M3U account a frequent refresh schedule. Time-windowed streams only attach and detach during a generation, so keep Teamarr's schedule running, or set a daily run and raise Teamarr's stream pre-buffer to cover the gap."
+      "help_text": "After each refresh of any M3U account chosen below, compares the stream names in the groups below with the last check. If new ones appear, a Teamarr generation starts. Dispatcharr only sees provider changes when it refreshes, so give the M3U account a frequent refresh schedule. Time-windowed streams only attach and detach during a generation, so keep Teamarr's schedule running, or set a daily run and raise Teamarr's stream pre-buffer to cover the gap."
     },
     {
       "id": "sync_enabled",
@@ -29,12 +29,12 @@
     },
     {
       "id": "sync_account",
-      "type": "select",
-      "label": "M3U account",
-      "help_text": "The M3U account to watch. To see a new account here, press Reload Plugin at the top of this page.",
-      "default": "",
+      "type": "multiselect",
+      "label": "M3U accounts",
+      "help_text": "The M3U accounts to watch. Pick one or more. A refresh of any of them starts the check. To see a new account here, press Reload Plugin at the top of this page.",
+      "default": [],
       "options": [],
-      "placeholder": "Choose an account"
+      "placeholder": "Choose accounts"
     },
     {
       "id": "sync_groups",
